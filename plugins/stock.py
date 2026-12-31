@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 
 from past.utils import old_div
-import re
+from urllib.parse import quote
 
 from util import hook, http
+
+API = "https://api.eulerpool.com/api/1"
 
 
 def human_price(x):
@@ -14,59 +16,90 @@ def human_price(x):
     return "{:,.0f}".format(x)
 
 
-@hook.api_key("iexcloud")
+def market_cap_dollars(value):
+    if value is None:
+        return None
+    value = float(value)
+    # Eulerpool market cap is published in millions.
+    return value * 1e6 if value < 1e10 else value
+
+
+@hook.api_key("eulerpool")
 @hook.command
 def stock(inp, api_key=None):
     """.stock <symbol> [info] -- retrieves a weeks worth of stats for given symbol. Optionally displays information about the company."""
 
     if not api_key:
-        return "missing api key"
+        return "missing api key. IEX Cloud shut down on 31 Aug 2024; set an Eulerpool key."
 
     arguments = inp.split(" ")
-
     symbol = arguments[0].upper()
+    ident = quote(symbol, safe=".")
 
     try:
-        quote = http.get_json(
-            "https://cloud.iexapis.com/stable/stock/{symbol}/quote".format(
-                symbol=symbol
-            ),
+        quote_row = http.get_json(
+            "{}/market/quotes/latest".format(API),
+            stocks=symbol,
+            token=api_key,
+        )
+        profile = http.get_json(
+            "{}/equity/profile/{}".format(API, ident),
+            token=api_key,
+        )
+        candles = http.get_json(
+            "{}/equity/candles/{}".format(API, ident),
+            range="1m",
+            token=api_key,
+        )
+        metrics = http.get_json(
+            "{}/equity/metrics/{}".format(API, ident),
             token=api_key,
         )
     except http.HTTPError:
         return "{} is not a valid stock symbol.".format(symbol)
 
-    if (
-        quote["extendedPriceTime"]
-        and quote["latestUpdate"] < quote["extendedPriceTime"]
-    ):
-        price = quote["extendedPrice"]
-        change = quote["extendedChange"]
-    elif quote["latestSource"] == "Close" and quote.get("iexRealtimePrice"):
-        # NASDAQ stocks don't have extendedPrice anymore :(
-        price = quote["iexRealtimePrice"]
-        change = price - quote["previousClose"]
-    else:
-        price = quote["latestPrice"]
-        change = quote["change"]
+    row = quote_row.get(symbol) if isinstance(quote_row, dict) else None
+    if not row or not isinstance(candles, list) or len(candles) < 2:
+        return "{} is not a valid stock symbol.".format(symbol)
 
-    def maybe(name, key, fmt=human_price):
-        if quote.get(key):
-            return " | {0}: {1}".format(name, fmt(float(quote[key])))
+    last = candles[-1]
+    prev_close = float(last["close"])
+    price = float(row.get("price") or prev_close)
+    # A live quote belongs to the session after the last completed candle.
+    if abs(price - prev_close) > 1e-9:
+        change = price - prev_close
+        previous = prev_close
+    else:
+        previous = float(candles[-2]["close"])
+        change = prev_close - previous
+    percent_change = 100 * change / previous if previous else 0
+
+    def maybe(name, value, fmt=human_price):
+        if value:
+            return " | {0}: {1}".format(name, fmt(float(value)))
         return ""
 
+    pe = None
+    mcap = None
+    if isinstance(metrics, dict):
+        valuation = metrics.get("valuation") or {}
+        pe = valuation.get("pe")
+        mcap = market_cap_dollars(valuation.get("marketCap"))
+    if mcap is None and isinstance(profile, dict):
+        mcap = market_cap_dollars(profile.get("mcap"))
+
     response = {
-        "name": quote["companyName"],
+        "name": (profile or {}).get("name") or symbol,
         "change": change,
-        "percent_change": 100 * change / (price - change),
-        "symbol": quote["symbol"],
+        "percent_change": percent_change,
+        "symbol": (profile or {}).get("ticker") or symbol,
         "price": price,
         "color": "05" if change < 0 else "03",
-        "high": quote["high"],
-        "low": quote["low"],
-        "average_volume": maybe("Volume", "latestVolume"),
-        "market_cap": maybe("MCAP", "marketCap"),
-        "pe_ratio": maybe("P/E", "peRatio", fmt="{:.2f}".format),
+        "high": last.get("high"),
+        "low": last.get("low"),
+        "average_volume": maybe("Volume", last.get("volume")),
+        "market_cap": maybe("MCAP", mcap),
+        "pe_ratio": maybe("P/E", pe, fmt="{:.2f}".format),
     }
 
     return (
@@ -84,4 +117,4 @@ if __name__ == "__main__":
     import os, sys
 
     for arg in sys.argv[1:]:
-        print(stock(arg, api_key=os.getenv("KEY")))
+        print(stock(arg, api_key=os.getenv("EULERPOOL_API_KEY") or os.getenv("KEY")))
